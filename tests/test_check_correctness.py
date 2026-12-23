@@ -513,6 +513,38 @@ def test_mask_to_trace_clearance_catches_small_opening(tmp_path):
     assert result.metric.measured_value == pytest.approx(0.01, abs=0.005)
 
 
+@pytest.mark.parametrize("neighbor_y, extra_flash, status, gap", [
+    (None, "", "not_applicable", None),
+    (1860000, "", "fail", 0.01),
+    (2050000, "", "pass", 0.20),
+    # A second flash of the same aperture does not own the first pad's trace.
+    (None, "X8700000Y2160000D03*\n", "fail", 0.01),
+    # Even overlapping flashes can belong to different pads.
+    (None, "X7200000Y2160000D03*\n", "fail", 0.01),
+])
+def test_mask_to_trace_roundrect_flash(tmp_path, neighbor_y, extra_flash, status, gap):
+    # A 3.4 x 1.5 mm opening centred at (5, 1). KiCad plots its rounded
+    # corners as separate circles. One trace leaves the short edge.
+    opening = (
+        "%FSLAX46Y46*%\n%MOMM*%\n"
+        "%AMRoundRect*21,1,2.9,1.5,0,0,0*21,1,3.4,1,0,0,0*"
+        "1,1,0.5,-1.45,-0.5*1,1,0.5,1.45,-0.5*"
+        "1,1,0.5,1.45,0.5*1,1,0.5,-1.45,0.5*%\n"
+        f"%ADD10RoundRect*%\nD10*\nX5000000Y1000000D03*\n{extra_flash}M02*\n"
+    )
+    copper = (
+        "%FSLAX46Y46*%\n%MOMM*%\n%ADD10C,0.8*%\n%ADD11C,0.2*%\nD10*\n"
+        "X5000000Y1000000D02*\nX9000000Y1000000D01*\n"
+    )
+    if neighbor_y is not None:
+        copper += f"D11*\nX2000000Y{neighbor_y}D02*\nX9000000Y{neighbor_y}D01*\n"
+    z = make_gerber_zip(tmp_path, {"board.gtl": copper + "M02*\n", "board.gts": opening})
+    result = run_single_check(z, load_check_definition("mask_to_trace_clearance"))
+    assert result.status == status
+    if gap is not None:
+        assert result.metric.measured_value == pytest.approx(gap)
+
+
 def test_solder_mask_expansion_checks_elongated_pads(tmp_path):
     """Regression: an elongated pad's mask expansion must be evaluated.
 

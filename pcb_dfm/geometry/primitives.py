@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Iterable, List
+from typing import Iterable, List, Optional, Tuple
 
 
 @dataclass(frozen=True)
@@ -55,6 +55,8 @@ class Polygon:
     """
     vertices: List[Point2D]
     holes: List[List[Point2D]] = field(default_factory=list)
+    # Source file and object index for pieces of a multi-primitive Gerber flash.
+    flash: Optional[Tuple[str, int]] = field(default=None, compare=False, repr=False)
 
     def bounds(self) -> Bounds:
         return Bounds.from_points(self.vertices)

@@ -34,7 +34,7 @@ import fnmatch
 import json
 import math
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple, Union
+from typing import Callable, Dict, List, Optional, Tuple, Union
 
 from ..design_model import (
     Component,
@@ -402,8 +402,22 @@ def _convex_hull(points: List[Tuple[float, float]]) -> List[Tuple[float, float]]
     return lower[:-1] + upper[:-1]
 
 
-def _footprint_cutouts(fp: SNode, ox: float, oy: float, rot_deg: float
-                       ) -> List[List[Tuple[float, float]]]:
+_FootprintTransform = Callable[[float, float], Tuple[float, float]]
+
+
+def _footprint_transform(ox: float, oy: float, rot_deg: float) -> _FootprintTransform:
+    """Local footprint coordinates to the board, before the Gerber Y flip."""
+    # KiCad rotates counterclockwise on screen, where Y increases downwards.
+    a = math.radians(-rot_deg)
+    ca, sa = math.cos(a), math.sin(a)
+
+    def xf(lx: float, ly: float) -> Tuple[float, float]:
+        return (ox + lx * ca - ly * sa, oy + lx * sa + ly * ca)
+
+    return xf
+
+
+def _footprint_cutouts(fp: SNode, xf: _FootprintTransform) -> List[List[Tuple[float, float]]]:
     """Board openings a footprint declares on ``Edge.Cuts``, in absolute space.
 
     A mid-mount USB-C, an SD-card holder or a buzzer states the milled opening it
@@ -427,12 +441,6 @@ def _footprint_cutouts(fp: SNode, ox: float, oy: float, rot_deg: float
     In the KiCad frame -- flipped into the artwork frame later by
     ``_to_gerber_frame``, with pads and the courtyard.
     """
-    a = math.radians(rot_deg or 0.0)
-    ca, sa = math.cos(a), math.sin(a)
-
-    def xf(lx: float, ly: float) -> Tuple[float, float]:
-        return (ox + lx * ca - ly * sa, oy + lx * sa + ly * ca)
-
     def on_edge_cuts(g: SNode) -> bool:
         ln = _first(g, "layer")
         return bool(ln and _atoms(ln) and _atoms(ln)[0] == "Edge.Cuts")
@@ -519,8 +527,7 @@ def _closed_loops(segments: List[Tuple[Tuple[float, float], Tuple[float, float]]
     return loops
 
 
-def _courtyard_hull(fp: SNode, ox: float, oy: float, rot_deg: float
-                    ) -> Optional[List[Tuple[float, float]]]:
+def _courtyard_hull(fp: SNode, xf: _FootprintTransform) -> Optional[List[Tuple[float, float]]]:
     """Absolute convex-hull outline of a footprint's courtyard graphics
     (``*.CrtYd``).
 
@@ -530,14 +537,10 @@ def _courtyard_hull(fp: SNode, ox: float, oy: float, rot_deg: float
     tight -- a 45 deg rectangle's hull is the rotated rectangle, not its inflated
     box. In the KiCad frame (Y flipped to Gerber later, with pads).
     """
-    a = math.radians(rot_deg or 0.0)
-    ca, sa = math.cos(a), math.sin(a)
-    xs: List[float] = []
-    ys: List[float] = []
+    points: List[Tuple[float, float]] = []
 
     def add(lx: float, ly: float) -> None:
-        xs.append(ox + lx * ca - ly * sa)
-        ys.append(oy + lx * sa + ly * ca)
+        points.append(xf(lx, ly))
 
     def on_crtyd(g: SNode) -> bool:
         ln = _first(g, "layer")
@@ -579,9 +582,7 @@ def _courtyard_hull(fp: SNode, ox: float, oy: float, rot_deg: float
                 if p:
                     add(*p)
 
-    if not xs:
-        return None
-    return _convex_hull(list(zip(xs, ys)))
+    return _convex_hull(points) if points else None
 
 
 def _parse_components(root: SNode, nets: Dict[str, Net],
@@ -613,12 +614,13 @@ def _parse_components(root: SNode, nets: Dict[str, Net],
 
         if ref is None:
             continue
-        pads = (_parse_pads(fp, ref, x, y, rot, nets, num_to_name)
-                if (x is not None and y is not None) else [])
-        courtyard = (_courtyard_hull(fp, x, y, rot)
-                     if (x is not None and y is not None) else None)
-        required_cutouts = (_footprint_cutouts(fp, x, y, rot)
-                            if (x is not None and y is not None) else [])
+        if x is not None and y is not None:
+            xf = _footprint_transform(x, y, rot)
+            pads = _parse_pads(fp, ref, xf, nets, num_to_name)
+            courtyard = _courtyard_hull(fp, xf)
+            required_cutouts = _footprint_cutouts(fp, xf)
+        else:
+            pads, courtyard, required_cutouts = [], None, []
         comps.append(Component(
             ref=ref, value=value, footprint=footprint,
             x_mm=x, y_mm=y, rotation_deg=rot, side=_side_of_layer(layer),
@@ -627,7 +629,7 @@ def _parse_components(root: SNode, nets: Dict[str, Net],
     return comps
 
 
-def _parse_pads(fp: SNode, ref: str, ox: float, oy: float, rot_deg: float,
+def _parse_pads(fp: SNode, ref: str, xf: _FootprintTransform,
                 nets: Dict[str, Net], num_to_name: Dict[str, str]) -> List[Pad]:
     """Footprint pads in absolute mm (pad ``at`` is relative to the footprint
     origin and is rotated by the footprint rotation).
@@ -635,8 +637,6 @@ def _parse_pads(fp: SNode, ref: str, ox: float, oy: float, rot_deg: float,
     A pad's ``(net ...)`` reference also seeds a net access point (``NetPoint``)
     at the pad's absolute location, so a KiCad board -- like an IPC-D-356 netlist
     -- lets the design-data checks resolve pads to nets by coincidence."""
-    a = math.radians(rot_deg or 0.0)
-    ca, sa = math.cos(a), math.sin(a)
     pads: List[Pad] = []
     for pad in _tagged(fp, "pad"):
         name = pad[1] if len(pad) > 1 and isinstance(pad[1], str) else None
@@ -648,17 +648,16 @@ def _parse_pads(fp: SNode, ref: str, ox: float, oy: float, rot_deg: float,
         if dx is None or dy is None:
             continue
         through = pad_type in ("thru_hole", "np_thru_hole")
-        ax = ox + dx * ca - dy * sa
-        ay = oy + dx * sa + dy * ca
+        ax, ay = xf(dx, dy)
         shape = pad[3] if len(pad) > 3 and isinstance(pad[3], str) else None
         size = _first(pad, "size")
         pw, ph = _fatom(size, 0), _fatom(size, 1)
-        pad_rot = _fatom(at, 2) or 0.0   # pad rotation, relative to the footprint
+        # KiCad stores the pad angle in board coordinates, already counterclockwise.
         pads.append(Pad(
             name=name, x_mm=ax, y_mm=ay,
             pad_type=pad_type, through_hole=through,
             width_mm=pw, height_mm=ph, shape=shape,
-            rotation_deg=(rot_deg or 0.0) + pad_rot,
+            rotation_deg=_fatom(at, 2) or 0.0,
         ))
         net_name = _resolve_net_name(_first(pad, "net"), num_to_name)
         if net_name:
@@ -696,7 +695,6 @@ def _to_gerber_frame(components: List[Component], nets: Dict[str, Net]) -> None:
             c.y_mm = -c.y_mm
         for p in c.pads:
             p.y_mm = -p.y_mm
-            p.rotation_deg = -p.rotation_deg   # mirror about X flips orientation
         if c.courtyard is not None:
             c.courtyard = [(px, -py) for (px, py) in c.courtyard]  # flip Y
         if c.required_cutouts:

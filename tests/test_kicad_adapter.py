@@ -5,6 +5,8 @@ from __future__ import annotations
 import math
 import pathlib
 
+import pytest
+
 from pcb_dfm.ingest.design_data import load_design_data
 from pcb_dfm.ingest.design_intel import build_pad_net_index
 
@@ -116,19 +118,37 @@ def test_pads_parsed_with_absolute_positions(tmp_path):
 
 
 def test_pad_positions_rotate_with_footprint(tmp_path):
-    d = tmp_path / "pr"
-    d.mkdir()
-    (d / "pr.kicad_pcb").write_text(
-        '(kicad_pcb (net 0 "")\n'
-        '  (footprint "Diode_SMD:D_0603" (layer "F.Cu") (at 100 50 90)\n'
-        '    (property "Reference" "D1")\n'
-        '    (pad "1" smd rect (at -0.75 0) (size 0.9 0.8) (layers "F.Cu"))))',
+    pcb = tmp_path / "rotated.kicad_pcb"
+    pcb.write_text(
+        '(kicad_pcb (net 1 "GND")\n'
+        '  (footprint "Test:R" (layer "F.Cu") (at 100 50 90)\n'
+        '    (property "Reference" "R1")\n'
+        '    (fp_rect (start -2 -1) (end 3 2) (layer "F.CrtYd"))\n'
+        '    (fp_rect (start 2 0.5) (end 2.8 1.2) (layer "Edge.Cuts"))\n'
+        '    (pad "1" smd rect (at -0.75 0 90) (size 1.1 0.5) (layers "F.Cu") (net 1 "GND"))\n'
+        '    (pad "2" smd rect (at 0.75 0.5 90) (size 1.1 0.5) (layers "F.Cu")))\n'
+        '  (footprint "Test:R" (layer "F.Cu") (at 125 50 270)\n'
+        '    (property "Reference" "R2")\n'
+        '    (pad "1" smd rect (at -0.75 0 270) (size 1.1 0.5) (layers "F.Cu"))\n'
+        '    (pad "2" smd rect (at 0.75 0.5 45) (size 1.1 0.5) (layers "F.Cu"))))',
         encoding="utf-8",
     )
-    p1 = {c.ref: c for c in load_design_data(d).components}["D1"].pin1()
-    # (-0.75, 0) rotated 90° -> (0, -0.75); abs (100, 49.25) in KiCad frame,
-    # then Y flipped into the Gerber frame -> (100, -49.25)
-    assert abs(p1.x_mm - 100.0) < 1e-9 and abs(p1.y_mm - -49.25) < 1e-9
+    dd = load_design_data(pcb)
+    r1, r2 = dd.components
+    # Flash centres and outlines from KiCad's F.Cu, F.CrtYd and Edge.Cuts Gerbers.
+    assert [(p.x_mm, p.y_mm) for p in r1.pads] == [(100, -50.75), (100.5, -49.25)]
+    assert [(p.x_mm, p.y_mm) for p in r2.pads] == [(125, -49.25), (124.5, -50.75)]
+    point, = dd.nets["GND"].points
+    assert (point.x_mm, point.y_mm) == (100, -50.75)
+    assert r1.pin1().contains(100, -50.3)   # 0.5 wide, 1.1 tall after placement
+    assert not r1.pin1().contains(100.45, -50.75)
+    # Pad 2 is angled independently of R2. In the Gerber frame it slopes up.
+    assert r2.pads[1].contains(124.8, -50.45)
+    assert not r2.pads[1].contains(124.8, -51.05)
+    assert (99, -47) in r1.courtyard
+    hole, = r1.required_cutouts
+    assert min(x for x, _ in hole) == pytest.approx(100.5)
+    assert min(y for _, y in hole) == pytest.approx(-48)
 
 
 def test_vias_parsed_onto_net(tmp_path):

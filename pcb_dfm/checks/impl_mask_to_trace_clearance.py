@@ -313,21 +313,25 @@ def run_mask_to_trace_clearance(ctx: CheckContext) -> CheckResult:
             for i, b in enumerate(seg_bounds)
         ])
 
+        # KiCad flashes a roundrect as strips and corner circles. All pieces
+        # of one flash own the same traces, even if only a strip meets them.
+        # Distinct flashes can overlap and still belong to different pads.
+        owners: dict[object, set[int]] = defaultdict(set)
         for opening in openings:
-            ob = opening.bounds
-            ob_bounds = Bounds(ob.min_x, ob.min_y, ob.max_x, ob.max_y)
-
             # Pass 1: which conductors does this opening sit on? Those are its
             # own pad and that pad's routing -- not neighbors. Overlap requires
             # the bounding boxes to overlap, so only segments whose bbox meets
             # the opening's can qualify -- exactly what the index returns.
-            owning: set = set()
-            for i in seg_index.query_bbox(ob_bounds):
+            owning = owners[opening.poly.flash or opening]
+            for i in seg_index.query_bbox(opening.bounds):
                 if _bbox_gap(opening.bounds, seg_bounds[i]) > 0.0:
                     continue
                 if _opening_to_segment_clearance(opening.poly, segs[i]) <= 0.0:
                     owning.add(group_of[i])
 
+        for opening in openings:
+            ob = opening.bounds
+            owning = owners[opening.poly.flash or opening]
             # Pass 2: nearest copper belonging to any OTHER conductor.
             #
             # The bbox gap is a valid lower bound on the true clearance (every

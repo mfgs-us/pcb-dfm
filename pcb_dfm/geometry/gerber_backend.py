@@ -203,9 +203,14 @@ def gerber_polygons_mm(path: Path) -> List[Polygon]:
 
         dark: List[Polygon] = []
         clear: List[Polygon] = []
-        for obj in gf.objects:
+        for i, obj in enumerate(gf.objects):
             target = dark if getattr(obj, "polarity_dark", True) else clear
-            target.extend(_object_polygons_mm(obj))
+            pieces = _object_polygons_mm(obj)
+            if len(pieces) > 1 and type(obj).__name__ == "Flash":
+                flash = (str(path), i)
+                for piece in pieces:
+                    piece.flash = flash
+            target.extend(pieces)
     return _apply_clear_polarity(dark, clear)
 
 
